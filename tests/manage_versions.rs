@@ -133,6 +133,7 @@ ckb-cli           v2.0.0 (active)
 ckb-debugger      not installed
 fnn               v0.10.1 (active), v0.9.1
 ckb-light-client  not installed
+moleculec         not installed
 "
     );
     assert_eq!(snapshot(home.path()), before);

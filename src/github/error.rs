@@ -2,6 +2,8 @@ use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 
+use crate::crates_io::CratesIoError;
+
 #[derive(Debug, Error)]
 pub enum GithubError {
     #[error("request to {url} failed: {source}")]
@@ -66,6 +68,9 @@ pub enum GithubError {
         "download of {name} does not match the release asset GitHub lists ({reason}), so it was deleted; run the same command again"
     )]
     AssetChanged { name: String, reason: String },
+    /// A release lookup of a tool whose releases are crates.io versions.
+    #[error(transparent)]
+    CratesIo(#[from] CratesIoError),
 }
 
 impl GithubError {

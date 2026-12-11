@@ -1,3 +1,7 @@
+use std::io;
+use std::path::PathBuf;
+use std::process::ExitStatus;
+
 use thiserror::Error;
 
 #[derive(Debug, Error)]
@@ -20,4 +24,16 @@ pub enum ToolError {
         arch: &'static str,
         archives: String,
     },
+    #[error(
+        "This Windows on Arm can't run x64 programs; ckbup needs Windows 11 to install {tool}."
+    )]
+    NoX64Emulation { tool: &'static str },
+    #[error("cannot run {path} --version: {source}")]
+    VersionProbe {
+        path: PathBuf,
+        #[source]
+        source: io::Error,
+    },
+    #[error("{path} --version failed ({status})")]
+    VersionFailed { path: PathBuf, status: ExitStatus },
 }

@@ -1,5 +1,5 @@
 use crate::archive::ArchiveFormat;
-use crate::platform::{Host, Os};
+use crate::platform::{Arch, Host, Os};
 
 use super::ToolError;
 use super::registry::{Naming, Packaging, ToolSpec, Variant};
@@ -13,19 +13,50 @@ pub struct Candidate {
     pub variant: Variant,
 }
 
-/// Fails for hosts that no release of the tool has ever had a binary for,
-/// so the check needs no network request.
+/// Fails for hosts that no release of the tool has ever had a binary for and
+/// that no build recipe covers, so the check needs no network request.
 pub fn ensure_supported(tool: &ToolSpec, host: Host) -> Result<(), ToolError> {
-    host_part(tool, host).map(drop)
+    if tool.supports(host) {
+        Ok(())
+    } else {
+        Err(no_official_binary(tool, host))
+    }
+}
+
+/// Fails on Windows on Arm when the tool would install its x64 build and
+/// `runs_x64` says this Windows can't run x64 programs. `runs_x64` is asked
+/// only in that case.
+pub fn ensure_runs_x64(
+    tool: &ToolSpec,
+    host: Host,
+    runs_x64: impl FnOnce() -> bool,
+) -> Result<(), ToolError> {
+    if tool.takes_x64_build_on(host) && !runs_x64() {
+        return Err(ToolError::NoX64Emulation { tool: tool.name });
+    }
+    Ok(())
+}
+
+/// The line an install prints when `host` takes the x64 Windows build.
+pub fn emulation_note(tool: &ToolSpec, tag: &str, host: Host) -> Option<String> {
+    tool.takes_x64_build_on(host).then(|| {
+        format!(
+            "No Windows Arm64 build of {} {tag}; installing the x64 build, which Windows runs under emulation.",
+            tool.name
+        )
+    })
 }
 
 /// Archive names that would serve `host` for `tag`, most preferred first.
+/// Windows on Arm takes the names of the x64 Windows build.
 pub fn candidates(
     tool: &ToolSpec,
     tag: &str,
     host: Host,
     prefer_portable: bool,
 ) -> Result<Vec<Candidate>, ToolError> {
+    ensure_supported(tool, host)?;
+    let host = archive_host(tool, host);
     let host_part = host_part(tool, host)?;
     let format = match (tool.packaging, host.os) {
         (Packaging::ZipOnMacAndWindows, Os::Macos | Os::Windows) => ArchiveFormat::Zip,
@@ -48,18 +79,33 @@ pub fn candidates(
     Ok(candidates)
 }
 
+/// The host whose archives serve `host`: the x64 Windows build on Windows on Arm.
+fn archive_host(tool: &ToolSpec, host: Host) -> Host {
+    if tool.takes_x64_build_on(host) {
+        Host {
+            os: Os::Windows,
+            arch: Arch::X86_64,
+        }
+    } else {
+        host
+    }
+}
+
 /// The host part of an asset name, including its leading separator.
 fn host_part(tool: &ToolSpec, host: Host) -> Result<String, ToolError> {
     let part = match tool.naming {
         Naming::Triple => host.target_triple().map(|triple| format!("_{triple}")),
         Naming::ArchOs => host.arch_os().map(|pair| format!("-{pair}")),
     };
-    part.filter(|_| tool.supports(host))
-        .ok_or(ToolError::NoOfficialBinary {
-            tool: tool.name,
-            os: host.os.as_str(),
-            arch: host.arch.as_str(),
-        })
+    part.ok_or_else(|| no_official_binary(tool, host))
+}
+
+fn no_official_binary(tool: &ToolSpec, host: Host) -> ToolError {
+    ToolError::NoOfficialBinary {
+        tool: tool.name,
+        os: host.os.as_str(),
+        arch: host.arch.as_str(),
+    }
 }
 
 #[cfg(test)]
@@ -464,15 +510,84 @@ mod tests {
 
     #[test]
     fn unsupported_hosts_fail_without_names() {
-        let err = ensure_supported(find_tool("ckb-debugger").unwrap(), MAC_X64).unwrap_err();
+        let freebsd = Host {
+            os: Os::Other("freebsd"),
+            arch: Arch::X86_64,
+        };
+        let err = ensure_supported(find_tool("ckb-debugger").unwrap(), freebsd).unwrap_err();
         assert_eq!(
             err.to_string(),
-            "no official ckb-debugger binary for macos/x86_64"
+            "no official ckb-debugger binary for freebsd/x86_64"
         );
-        for tool in ["ckb", "ckb-cli", "ckb-debugger", "fnn", "ckb-light-client"] {
+        for tool in TOOLS_WITH_ARCHIVES {
             let spec = find_tool(tool).unwrap();
-            assert!(ensure_supported(spec, WINDOWS_ARM).is_err());
-            assert!(candidates(spec, "v1.0.0", WINDOWS_ARM, false).is_err());
+            assert!(ensure_supported(spec, freebsd).is_err());
+            assert!(candidates(spec, "v1.0.0", freebsd, false).is_err());
+        }
+    }
+
+    const TOOLS_WITH_ARCHIVES: [&str; 5] =
+        ["ckb", "ckb-cli", "ckb-debugger", "fnn", "ckb-light-client"];
+
+    #[test]
+    fn a_recipe_host_without_a_binary_is_supported() {
+        ensure_supported(find_tool("ckb-debugger").unwrap(), MAC_X64).unwrap();
+        assert_eq!(
+            names("ckb-debugger", "v1.1.2", MAC_X64, false),
+            [
+                "ckb-debugger_v1.1.2_x86_64-apple-darwin.tar.gz",
+                "ckb-debugger_v1.1.2_x86_64-apple-darwin-portable.tar.gz",
+            ]
+        );
+    }
+
+    #[test]
+    fn windows_on_arm_takes_the_x64_candidates_and_prints_the_note() {
+        for tool in TOOLS_WITH_ARCHIVES {
+            let spec = find_tool(tool).unwrap();
+            ensure_supported(spec, WINDOWS_ARM).unwrap();
+            ensure_runs_x64(spec, WINDOWS_ARM, || true).unwrap();
+            for prefer_portable in [false, true] {
+                assert_eq!(
+                    candidates(spec, "v1.0.0", WINDOWS_ARM, prefer_portable).unwrap(),
+                    candidates(spec, "v1.0.0", WINDOWS_X64, prefer_portable).unwrap(),
+                    "{tool}"
+                );
+            }
+            assert_eq!(
+                emulation_note(spec, "v1.0.0", WINDOWS_ARM).unwrap(),
+                format!(
+                    "No Windows Arm64 build of {tool} v1.0.0; installing the x64 build, which Windows runs under emulation."
+                )
+            );
+        }
+    }
+
+    #[test]
+    fn windows_on_arm_without_x64_support_is_refused_before_any_request() {
+        let fnn = find_tool("fnn").unwrap();
+        let err = ensure_runs_x64(fnn, WINDOWS_ARM, || false).unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "This Windows on Arm can't run x64 programs; ckbup needs Windows 11 to install fnn."
+        );
+        let moleculec = find_tool("moleculec").unwrap();
+        ensure_runs_x64(moleculec, WINDOWS_ARM, || {
+            panic!("moleculec builds natively")
+        })
+        .unwrap();
+        assert_eq!(emulation_note(moleculec, "v0.9.2", WINDOWS_ARM), None);
+    }
+
+    #[test]
+    fn native_x86_64_windows_is_unchanged() {
+        for tool in TOOLS_WITH_ARCHIVES {
+            let spec = find_tool(tool).unwrap();
+            ensure_runs_x64(spec, WINDOWS_X64, || panic!("asked only on Arm")).unwrap();
+            assert_eq!(emulation_note(spec, "v1.0.0", WINDOWS_X64), None);
+            for host in [LINUX_X64, LINUX_ARM, MAC_X64, MAC_ARM] {
+                ensure_runs_x64(spec, host, || panic!("asked only on Arm")).unwrap();
+            }
         }
     }
 }

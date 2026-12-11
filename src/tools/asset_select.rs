@@ -203,11 +203,24 @@ mod tests {
         let err = select_asset(
             find_tool("fnn").unwrap(),
             "v0.9.1",
-            host(Os::Windows, Arch::Aarch64),
+            host(Os::Other("freebsd"), Arch::X86_64),
             false,
             FNN_V0_9_1,
         )
         .unwrap_err();
         assert!(matches!(err, ToolError::NoOfficialBinary { .. }));
+    }
+
+    #[test]
+    fn windows_on_arm_selects_the_x64_archive() {
+        let fnn = select_asset(
+            find_tool("fnn").unwrap(),
+            "v0.9.1",
+            host(Os::Windows, Arch::Aarch64),
+            false,
+            FNN_V0_9_1,
+        )
+        .unwrap();
+        assert_eq!(fnn.archive, "fnn_v0.9.1-x86_64-windows.tar.gz");
     }
 }

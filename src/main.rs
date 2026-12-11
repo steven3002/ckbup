@@ -1,12 +1,14 @@
 mod archive;
 mod cli;
 mod commands;
+mod crates_io;
 mod error;
 mod github;
 mod integrity;
 mod output;
 mod platform;
 mod releases;
+mod source_build;
 mod store;
 mod tools;
 
