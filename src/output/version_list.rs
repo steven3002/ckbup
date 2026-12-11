@@ -32,6 +32,8 @@ pub struct VersionRow {
     pub state: State,
     /// The version folder; `None` when the version is not installed.
     pub folder: Option<PathBuf>,
+    /// Whether cargo built this version from source.
+    pub built_from_source: bool,
 }
 
 /// One supported tool and its versions, newest first.
@@ -41,7 +43,7 @@ pub struct ToolRow {
     pub versions: Vec<VersionRow>,
 }
 
-/// One stable release on GitHub.
+/// One stable release.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ReleaseRow {
     pub tag: String,
@@ -49,17 +51,21 @@ pub struct ReleaseRow {
     pub date: String,
     /// Whether the release is installed or active here.
     pub state: Option<State>,
-    /// What this host lacks for the release: an archive, or a checksum.
+    /// What this host lacks for the release (an archive or a checksum), or
+    /// that it builds from source.
     pub note: Option<String>,
 }
 
-/// The tool, repository (`<owner>/<repo>`) and host (`<os>/<arch>`) of an
-/// available-releases view.
+/// The tool, release source, host (`<os>/<arch>`) and page of every release
+/// of an available-releases view.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AvailableHeader {
     pub tool: String,
-    pub repo: String,
+    /// `<owner>/<repo>`, or `crates.io/crates/<name>`.
+    pub source: String,
     pub host: String,
+    /// The page that lists every release.
+    pub older: String,
 }
 
 /// `ckbup list`: one line per tool with its versions, or `not installed`.
@@ -97,7 +103,8 @@ pub fn tools_view(tools: &[ToolRow]) -> String {
     text
 }
 
-/// `ckbup list <tool>`: one line per version with its state and folder.
+/// `ckbup list <tool>`: one line per version with its state, how it was
+/// installed when cargo built it, and its folder.
 pub fn tool_view(tool: &str, versions: &[VersionRow]) -> String {
     if versions.is_empty() {
         return format!("{tool}: no versions installed. Install one with: ckbup install {tool}\n");
@@ -106,9 +113,14 @@ pub fn tool_view(tool: &str, versions: &[VersionRow]) -> String {
         .iter()
         .map(|row| {
             let state = match row.state {
-                State::Installed => String::new(),
-                state => state.label().to_string(),
+                State::Installed => None,
+                state => Some(state.label()),
             };
+            let state = state
+                .into_iter()
+                .chain(row.built_from_source.then_some("built from source"))
+                .collect::<Vec<_>>()
+                .join(", ");
             let folder = row
                 .folder
                 .as_ref()
@@ -131,7 +143,7 @@ pub fn tool_view(tool: &str, versions: &[VersionRow]) -> String {
 pub fn available_view(header: &AvailableHeader, releases: &[ReleaseRow]) -> String {
     let mut text = format!(
         "{} ({}), newest stable releases for {}:\n",
-        header.tool, header.repo, header.host
+        header.tool, header.source, header.host
     );
     if releases.is_empty() {
         text.push_str("  none found\n");
@@ -153,10 +165,7 @@ pub fn available_view(header: &AvailableHeader, releases: &[ReleaseRow]) -> Stri
         text.push_str(line);
         text.push('\n');
     }
-    text.push_str(&format!(
-        "Older releases: https://github.com/{}/releases\n",
-        header.repo
-    ));
+    text.push_str(&format!("Older releases: {}\n", header.older));
     text
 }
 
@@ -215,6 +224,16 @@ mod tests {
             version: version.to_string(),
             state,
             folder: folder.map(PathBuf::from),
+            built_from_source: false,
+        }
+    }
+
+    fn header(tool: &str, source: &str, host: &str, older: &str) -> AvailableHeader {
+        AvailableHeader {
+            tool: tool.to_string(),
+            source: source.to_string(),
+            host: host.to_string(),
+            older: older.to_string(),
         }
     }
 
@@ -239,6 +258,7 @@ mod tests {
                 ],
             ),
             tool("ckb-light-client", vec![]),
+            tool("moleculec", vec![]),
         ];
         assert_eq!(
             tools_view(&tools),
@@ -248,6 +268,7 @@ ckb-cli           v2.0.0 (active)
 ckb-debugger      v1.1.1 (active)
 fnn               v0.10.1 (active), v0.9.1
 ckb-light-client  not installed
+moleculec         not installed
 "
         );
     }
@@ -266,11 +287,12 @@ ckb-light-client  not installed
             tool_view("fnn", &fnn),
             "v0.10.1                /f/v0.10.1\nv0.9.1   active, held  /f/v0.9.1\n"
         );
-        let header = AvailableHeader {
-            tool: "fnn".to_string(),
-            repo: "nervosnetwork/fiber".to_string(),
-            host: "linux/x86_64".to_string(),
-        };
+        let header = header(
+            "fnn",
+            "nervosnetwork/fiber",
+            "linux/x86_64",
+            "https://github.com/nervosnetwork/fiber/releases",
+        );
         let releases = [release(
             "v0.9.1",
             "2026-09-11",
@@ -356,6 +378,27 @@ fnn v0.9.1 is recorded as active but is not installed. Install it again with: ck
         assert_eq!(tool_view("fnn", &versions), "v0.9.1  /f/v0.9.1\n");
     }
 
+    #[test]
+    fn tool_view_marks_a_version_built_from_source() {
+        let built = |version, state, folder| VersionRow {
+            built_from_source: true,
+            ..row(version, state, Some(folder))
+        };
+        let versions = [
+            built("v0.9.2", State::Active, "/m/v0.9.2"),
+            built("v0.9.1", State::Installed, "/m/v0.9.1"),
+            row("v0.9.0", State::Installed, Some("/m/v0.9.0")),
+        ];
+        assert_eq!(
+            tool_view("moleculec", &versions),
+            "\
+v0.9.2  active, built from source  /m/v0.9.2
+v0.9.1  built from source          /m/v0.9.1
+v0.9.0                             /m/v0.9.0
+"
+        );
+    }
+
     fn release(tag: &str, date: &str, state: Option<State>, note: Option<&str>) -> ReleaseRow {
         ReleaseRow {
             tag: tag.to_string(),
@@ -367,11 +410,12 @@ fnn v0.9.1 is recorded as active but is not installed. Install it again with: ck
 
     #[test]
     fn available_view_shows_state_notes_and_the_releases_page() {
-        let header = AvailableHeader {
-            tool: "ckb-light-client".to_string(),
-            repo: "nervosnetwork/ckb-light-client".to_string(),
-            host: "windows/x86_64".to_string(),
-        };
+        let header = header(
+            "ckb-light-client",
+            "nervosnetwork/ckb-light-client",
+            "windows/x86_64",
+            "https://github.com/nervosnetwork/ckb-light-client/releases",
+        );
         let releases = [
             release("v0.5.4", "2026-01-02", Some(State::Active), None),
             release("v0.5.3", "2025-09-09", None, None),
@@ -395,12 +439,37 @@ Older releases: https://github.com/nervosnetwork/ckb-light-client/releases
     }
 
     #[test]
+    fn available_view_of_a_crates_io_tool_links_its_crate_page() {
+        let header = header(
+            "moleculec",
+            "crates.io/crates/moleculec",
+            "windows/x86_64",
+            "https://crates.io/crates/moleculec",
+        );
+        let note = Some("builds from source (needs cargo)");
+        let releases = [
+            release("v0.9.2", "2025-11-21", None, note),
+            release("v0.9.1", "2025-07-25", Some(State::Active), note),
+        ];
+        assert_eq!(
+            available_view(&header, &releases),
+            "\
+moleculec (crates.io/crates/moleculec), newest stable releases for windows/x86_64:
+  v0.9.2  2025-11-21  builds from source (needs cargo)
+  v0.9.1  2025-07-25  active, builds from source (needs cargo)
+Older releases: https://crates.io/crates/moleculec
+"
+        );
+    }
+
+    #[test]
     fn available_view_without_stable_releases() {
-        let header = AvailableHeader {
-            tool: "fnn".to_string(),
-            repo: "nervosnetwork/fiber".to_string(),
-            host: "linux/x86_64".to_string(),
-        };
+        let header = header(
+            "fnn",
+            "nervosnetwork/fiber",
+            "linux/x86_64",
+            "https://github.com/nervosnetwork/fiber/releases",
+        );
         assert_eq!(
             available_view(&header, &[]),
             "\

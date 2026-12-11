@@ -60,6 +60,14 @@ pub enum StoreError {
         "another ckbup is downloading {asset} ({lock}); run the command again when it finishes"
     )]
     DownloadBusy { asset: String, lock: PathBuf },
+    #[error(
+        "another ckbup is building {tool} {version} ({lock}); run the command again when it finishes"
+    )]
+    BuildBusy {
+        tool: String,
+        version: String,
+        lock: PathBuf,
+    },
     #[error("CKBUP_KEEP_ARCHIVES must be 1 or 0")]
     KeepArchivesValue,
     #[error("{tool} is not installed. Install it with: ckbup install {tool}")]

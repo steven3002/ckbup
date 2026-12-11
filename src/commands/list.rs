@@ -4,14 +4,14 @@ use crate::github::{GithubClient, Release};
 use crate::output::version_list::{self, AvailableHeader, ReleaseRow, State, ToolRow, VersionRow};
 use crate::platform::Host;
 use crate::releases;
-use crate::store::{self, ActiveState, Layout};
+use crate::store::{self, ActiveState, InstallRecord, Layout};
 use crate::tools::{self, ToolSpec, newest_first};
 
 /// How many stable releases `list --available` shows per tool.
 const AVAILABLE_LIMIT: usize = 10;
 
 /// Lists installed versions, or with `--available` the newest stable releases
-/// on GitHub. It never writes to the ckbup home.
+/// of each tool's source. It never writes to the ckbup home.
 pub fn run(args: &ListArgs) -> Result<(), Error> {
     let host = Host::detect();
     let layout = Layout::from_env()?;
@@ -29,8 +29,9 @@ pub fn run(args: &ListArgs) -> Result<(), Error> {
             let versions = version_rows(&layout, tool, host, &active)?;
             let header = AvailableHeader {
                 tool: tool.name.to_string(),
-                repo: tool.source.to_string(),
+                source: tool.source.to_string(),
                 host: format!("{}/{}", host.os.as_str(), host.arch.as_str()),
+                older: tool.source.releases_page(),
             };
             if index > 0 {
                 println!();
@@ -82,14 +83,19 @@ fn version_rows(
     let binary_file = host.executable_name(tool.binary);
     let mut rows: Vec<VersionRow> = store::installed_versions(layout, tool.name, &binary_file)?
         .into_iter()
-        .map(|version| VersionRow {
-            state: if active == Some(&version) {
-                active_state
-            } else {
-                State::Installed
-            },
-            folder: Some(layout.toolchain_dir(tool.name, &version)),
-            version,
+        .map(|version| {
+            let folder = layout.toolchain_dir(tool.name, &version);
+            VersionRow {
+                state: if active == Some(&version) {
+                    active_state
+                } else {
+                    State::Installed
+                },
+                built_from_source: InstallRecord::read_from(&folder)
+                    .is_some_and(|record| record.is_source_build()),
+                folder: Some(folder),
+                version,
+            }
         })
         .collect();
     let missing = active.filter(|active| rows.iter().all(|row| &row.version != *active));
@@ -98,6 +104,7 @@ fn version_rows(
             version: version.clone(),
             state: State::ActiveMissing,
             folder: None,
+            built_from_source: false,
         });
         rows.sort_by(|a, b| newest_first(&a.version, &b.version));
     }
@@ -128,8 +135,13 @@ fn release_rows(
 }
 
 /// What `host` lacks for `release`: an archive under the names `install`
-/// looks for, or any checksum for the archive it would pick.
+/// looks for, or any checksum for the archive it would pick. A release that
+/// `install` builds from source says so instead.
 fn host_note(tool: &ToolSpec, host: Host, release: &Release) -> Option<String> {
+    const FROM_SOURCE: &str = "builds from source (needs cargo)";
+    if tool.always_builds() {
+        return Some(FROM_SOURCE.to_string());
+    }
     let published: Vec<&str> = release
         .assets
         .iter()
@@ -137,6 +149,9 @@ fn host_note(tool: &ToolSpec, host: Host, release: &Release) -> Option<String> {
         .collect();
     let Ok(candidate) = tools::select_asset(tool, &release.tag_name, host, false, &published)
     else {
+        if tool.builds_for(host) {
+            return Some(FROM_SOURCE.to_string());
+        }
         return Some(format!(
             "no archive for {}/{}",
             host.os.as_str(),
@@ -157,7 +172,7 @@ fn host_note(tool: &ToolSpec, host: Host, release: &Release) -> Option<String> {
 mod tests {
     use super::*;
     use crate::platform::{Arch, Os};
-    use crate::store::fake_home;
+    use crate::store::{SourceOrigin, SourceRecord, fake_home};
 
     const WINDOWS: Host = Host {
         os: Os::Windows,
@@ -211,6 +226,7 @@ mod tests {
             version: version.to_string(),
             state,
             folder: None,
+            built_from_source: false,
         }
     }
 
@@ -256,6 +272,44 @@ mod tests {
                 "2024-11-13",
                 Some(State::Installed),
                 Some("no checksum (needs --allow-unverified)")
+            )]
+        );
+    }
+
+    #[test]
+    fn a_release_that_builds_from_source_says_so() {
+        let mac_x64 = Host {
+            os: Os::Macos,
+            arch: Arch::X86_64,
+        };
+        let debugger = tools::find_tool("ckb-debugger").unwrap();
+        let json = r#"[
+            {"tag_name": "v1.1.2", "draft": false, "prerelease": false,
+             "published_at": "2026-11-16T05:56:01Z", "assets": [
+                {"name": "ckb-debugger_v1.1.2_x86_64-pc-windows-msvc.tar.gz", "browser_download_url": "u",
+                 "digest": "sha256:1b03e2b6b83be85c"}]}
+        ]"#;
+        assert_eq!(
+            release_rows(debugger, mac_x64, &releases(json), &[]),
+            [row(
+                "v1.1.2",
+                "2026-11-16",
+                None,
+                Some("builds from source (needs cargo)")
+            )]
+        );
+
+        let moleculec = tools::find_tool("moleculec").unwrap();
+        let versions = [installed("v0.9.2", State::Active)];
+        let json =
+            r#"[{"tag_name": "v0.9.2", "published_at": "2025-11-21T06:35:02Z", "assets": []}]"#;
+        assert_eq!(
+            release_rows(moleculec, WINDOWS, &releases(json), &versions),
+            [row(
+                "v0.9.2",
+                "2025-11-21",
+                Some(State::Active),
+                Some("builds from source (needs cargo)")
             )]
         );
     }
@@ -317,11 +371,13 @@ mod tests {
                     version: "v0.10.1".to_string(),
                     state: State::Installed,
                     folder: Some(layout.toolchain_dir("fnn", "v0.10.1")),
+                    built_from_source: false,
                 },
                 VersionRow {
                     version: "v0.9.1".to_string(),
                     state: State::Active,
                     folder: Some(layout.toolchain_dir("fnn", "v0.9.1")),
+                    built_from_source: false,
                 },
             ]
         );
@@ -343,5 +399,35 @@ mod tests {
         let rows = version_rows(&layout, fnn, linux, &fnn_active("v0.9.1", true)).unwrap();
         let states: Vec<State> = rows.iter().map(|row| row.state).collect();
         assert_eq!(states, [State::Installed, State::ActiveHeld]);
+    }
+
+    #[test]
+    fn a_version_with_a_source_record_is_built_from_source() {
+        let dir = tempfile::tempdir().unwrap();
+        let layout = fake_home::layout(dir.path());
+        let moleculec = tools::find_tool("moleculec").unwrap();
+        let linux = Host {
+            os: Os::Linux,
+            arch: Arch::X86_64,
+        };
+        let built = fake_home::install(&layout, "moleculec", "v0.9.2", &["moleculec"]);
+        fake_home::install(&layout, "moleculec", "v0.9.1", &["moleculec"]);
+        InstallRecord::Source(SourceRecord {
+            package: "moleculec".to_string(),
+            origin: SourceOrigin::CratesIo,
+            toolchain: "default".to_string(),
+            rustc: "rustc 1.95.0 (59807616e 2026-04-14)".to_string(),
+            configs: None,
+        })
+        .write_to(&built)
+        .unwrap();
+
+        let rows = version_rows(&layout, moleculec, linux, &ActiveState::default()).unwrap();
+
+        let marks: Vec<(&str, bool)> = rows
+            .iter()
+            .map(|row| (row.version.as_str(), row.built_from_source))
+            .collect();
+        assert_eq!(marks, [("v0.9.2", true), ("v0.9.1", false)]);
     }
 }

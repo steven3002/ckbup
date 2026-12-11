@@ -12,7 +12,7 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-use super::{Layout, StoreError};
+use super::{Layout, StoreError, build_dir};
 
 /// Leftovers in `downloads/` older than this are swept.
 const STALE_AFTER: Duration = Duration::from_secs(7 * 24 * 60 * 60);
@@ -83,7 +83,7 @@ impl Drop for DownloadLock {
 
 /// Opens or creates the lock file for writing, which the lock needs on every
 /// OS, and tries its lock once. `None` means another handle holds it.
-fn try_lock(path: &Path) -> io::Result<Option<DownloadLock>> {
+pub(super) fn try_lock(path: &Path) -> io::Result<Option<DownloadLock>> {
     let file = OpenOptions::new()
         .create(true)
         .write(true)
@@ -115,13 +115,16 @@ pub fn take_download(
 }
 
 /// Deletes what interrupted runs left in `downloads/` more than 7 days ago: a
-/// download's `.part`, record and lock file, which go together, and the
-/// `.tmp*` work folders of installs that were killed.
+/// download's `.part`, record and lock file, which go together, the `.tmp*`
+/// work folders of installs that were killed, and the build folders of
+/// source builds (see `build_dir`).
 ///
-/// A download is deleted only after its lock is taken, so one that another
-/// run is writing is skipped. Every failure is ignored.
+/// A download or build folder is deleted only after its lock is taken, so one
+/// that another run is using is skipped. Every failure is ignored.
 pub fn sweep_downloads(layout: &Layout) {
-    sweep_at(&layout.downloads_dir(), SystemTime::now());
+    let now = SystemTime::now();
+    sweep_at(&layout.downloads_dir(), now);
+    build_dir::sweep_builds_at(&layout.downloads_dir(), now);
 }
 
 fn sweep_at(dir: &Path, now: SystemTime) {
@@ -138,6 +141,8 @@ fn sweep_at(dir: &Path, now: SystemTime) {
         let is_dir = entry.file_type().is_ok_and(|kind| kind.is_dir());
         if is_dir && name.starts_with(WORK_PREFIX) {
             work_dirs.push((entry.path(), modified));
+        } else if build_dir::build_name(&name).is_some() {
+            continue;
         } else if let Some(asset) = asset_of(&name).filter(|_| !is_dir) {
             downloads
                 .entry(asset.to_string())
@@ -178,7 +183,7 @@ fn asset_of(name: &str) -> Option<&str> {
 
 /// Whether `modified` lies more than `STALE_AFTER` before `now`. An unknown or
 /// future time is never stale.
-fn is_stale(modified: Option<SystemTime>, now: SystemTime) -> bool {
+pub(super) fn is_stale(modified: Option<SystemTime>, now: SystemTime) -> bool {
     modified
         .and_then(|time| now.duration_since(time).ok())
         .is_some_and(|age| age > STALE_AFTER)
@@ -302,6 +307,22 @@ mod tests {
                 "recent.tar.gz.part",
                 "recent.tar.gz.part.toml"
             ]
+        );
+    }
+
+    #[test]
+    fn the_download_sweep_leaves_a_build_lock_to_the_build_sweep() {
+        let dir = tempfile::tempdir().unwrap();
+        let downloads = dir.path().join("downloads");
+        fs::create_dir_all(downloads.join("moleculec-v0.9.2.build")).unwrap();
+        fs::write(downloads.join("moleculec-v0.9.2.build.lock"), b"").unwrap();
+        let now = SystemTime::now();
+
+        sweep_at(&downloads, now + 8 * DAY);
+
+        assert_eq!(
+            fake_home::names(&downloads),
+            ["moleculec-v0.9.2.build", "moleculec-v0.9.2.build.lock"]
         );
     }
 

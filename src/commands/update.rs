@@ -6,8 +6,9 @@ use crate::commands::remove;
 use crate::error::Error;
 use crate::github::{GithubClient, GithubError};
 use crate::output::{activation_report, held_skip, hold_report, path_hint};
-use crate::platform::Host;
+use crate::platform::{self, Host};
 use crate::releases;
+use crate::source_build;
 use crate::store::{self, ActiveState, Hold, InstallRecord, Layout, StoreError};
 use crate::tools::{self, ToolSpec, Variant, newest_first};
 
@@ -18,6 +19,7 @@ struct UpdateOptions {
     allow_unverified: bool,
     keep_archives: bool,
     remove_old: bool,
+    force_source: bool,
 }
 
 /// What a tool's versions look like before its update.
@@ -88,6 +90,7 @@ pub fn run(args: &UpdateArgs) -> Result<(), Error> {
         allow_unverified: args.allow_unverified,
         keep_archives,
         remove_old: args.remove_old,
+        force_source: source_build::force_source_build(),
     };
     let mut failed = false;
     for tool in selected {
@@ -133,9 +136,15 @@ fn skips(named: bool, held: bool) -> bool {
 /// Whether the new version prefers the portable build: with `--portable`, or
 /// when the active version was installed from a portable build. A record never
 /// forces the standard build, because some standard Linux builds need a newer
-/// glibc than the portable ones.
+/// glibc than the portable ones. Only release records carry a variant.
 fn prefers_portable(flag: bool, record: Option<&InstallRecord>) -> bool {
-    flag || record.is_some_and(|record| record.variant == Variant::Portable)
+    flag || matches!(
+        record,
+        Some(InstallRecord::Release {
+            variant: Variant::Portable,
+            ..
+        })
+    )
 }
 
 fn decide(current: Current, latest: &str) -> Step {
@@ -171,6 +180,9 @@ fn update_tool(
     named: bool,
     options: UpdateOptions,
 ) -> Result<(), Error> {
+    if !source_build::builds_first(tool, options.force_source) {
+        tools::ensure_runs_x64(tool, host, platform::runs_x64_programs)?;
+    }
     let executables = tool.executables(host);
     store::sweep(layout, tool.name, &executables);
     let release = releases::latest_stable(client, tool)?;
@@ -219,6 +231,7 @@ fn update_tool(
                 prefer_portable: prefers_portable(options.portable, record.as_ref()),
                 allow_unverified: options.allow_unverified,
                 keep_archives: options.keep_archives,
+                force_source: options.force_source,
             };
             install::install_release(client, layout, tool, host, &release, install_options)?
         }
@@ -254,6 +267,7 @@ fn update_tool(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::store::{SourceOrigin, SourceRecord};
 
     fn current(active: Option<&str>) -> Current<'_> {
         Current {
@@ -376,7 +390,7 @@ mod tests {
 
     #[test]
     fn a_portable_record_makes_the_portable_build_preferred() {
-        let record = |variant| InstallRecord {
+        let record = |variant| InstallRecord::Release {
             archive: "fnn_v0.9.1-x86_64-linux-portable.tar.gz".to_string(),
             variant,
         };
@@ -385,5 +399,20 @@ mod tests {
         assert!(!prefers_portable(false, None));
         assert!(prefers_portable(true, None));
         assert!(prefers_portable(true, Some(&record(Variant::Standard))));
+    }
+
+    #[test]
+    fn a_source_record_does_not_make_the_portable_build_preferred() {
+        let record = InstallRecord::Source(SourceRecord {
+            package: "ckb-light-client".to_string(),
+            origin: SourceOrigin::Git {
+                url: "https://github.com/nervosnetwork/ckb-light-client".to_string(),
+                commit: "778590aa3ad7f71ee80b2d4c54af02c42e2dfa25".to_string(),
+            },
+            toolchain: "1.92.0".to_string(),
+            rustc: "rustc 1.92.0 (ded5c06cf 2025-12-08)".to_string(),
+            configs: Some("ckb-light-client_v0.5.4-x86_64-linux-portable.tar.gz".to_string()),
+        });
+        assert!(!prefers_portable(false, Some(&record)));
     }
 }

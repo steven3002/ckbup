@@ -120,7 +120,7 @@ mod tests {
     }
 
     fn record(archive: &str) -> InstallRecord {
-        InstallRecord {
+        InstallRecord::Release {
             archive: archive.to_string(),
             variant: Variant::Portable,
         }

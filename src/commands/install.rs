@@ -1,16 +1,18 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 
+use super::install_source::{self, Reason};
 use crate::archive;
 use crate::cli::{InstallArgs, parse_target};
 use crate::error::Error;
 use crate::github::{self, Asset, GithubClient, Release};
 use crate::integrity::{self, IntegrityError};
 use crate::output::{activation_report, hold_report, path_hint};
-use crate::platform::Host;
+use crate::platform::{self, Host};
 use crate::releases;
+use crate::source_build;
 use crate::store::{self, DownloadFiles, DownloadLock, Hold, InstallRecord, Layout, StoreError};
-use crate::tools::{self, Candidate, ToolSpec, Variant};
+use crate::tools::{self, Candidate, ToolError, ToolSpec, Variant};
 
 /// A SHA-256 the download must match, and where it was published.
 #[derive(Debug)]
@@ -36,6 +38,8 @@ pub struct InstallOptions {
     pub allow_unverified: bool,
     /// Keep the archive in the cache once it matched a published checksum.
     pub keep_archives: bool,
+    /// Build from source any tool that has a build recipe.
+    pub force_source: bool,
 }
 
 pub fn run(args: &InstallArgs) -> Result<(), Error> {
@@ -43,8 +47,16 @@ pub fn run(args: &InstallArgs) -> Result<(), Error> {
     let (tool_name, requested) = parse_target(&args.target);
     let tool = tools::find_tool(tool_name)?;
     let host = Host::detect();
-    // Fail on unsupported hosts before spending an API request.
+    // Fail on unsupported hosts, missing build tools and a Windows on Arm
+    // that can't run x64 programs before spending a request.
     tools::ensure_supported(tool, host)?;
+    let force_source = source_build::force_source_build();
+    let from_source = source_build::builds_first(tool, force_source);
+    if from_source {
+        install_source::check_prerequisites(tool, host)?;
+    } else {
+        tools::ensure_runs_x64(tool, host, platform::runs_x64_programs)?;
+    }
 
     let layout = Layout::from_env()?;
     store::sweep_downloads(&layout);
@@ -62,6 +74,7 @@ pub fn run(args: &InstallArgs) -> Result<(), Error> {
         prefer_portable: args.portable,
         allow_unverified: args.allow_unverified,
         keep_archives,
+        force_source,
     };
 
     let version_dir = match store::installed_dir(&layout, tool.name, tag, &binary_file) {
@@ -116,7 +129,8 @@ fn hold_on_activation(requested: Option<&str>) -> Hold {
 /// It picks the release's archive for the host, takes a cached copy that
 /// matches the published checksums or downloads it (resuming a download that
 /// stopped), verifies it, and moves the extracted package into place with its
-/// install record.
+/// install record. A tool that builds from source, or a release without an
+/// archive for a host its build recipe covers, goes to the source build.
 pub fn install_release(
     client: &GithubClient,
     layout: &Layout,
@@ -126,28 +140,48 @@ pub fn install_release(
     options: InstallOptions,
 ) -> Result<PathBuf, Error> {
     let tag = release.tag_name.as_str();
-    let candidate = select_archive(tool, host, release, options.prefer_portable)?;
-    let asset = release.require_asset(&candidate.archive)?;
-    let expected = expected_hashes(
-        client,
-        release,
-        tool,
-        asset,
-        &candidate,
-        options.allow_unverified,
-    )?;
+    if source_build::builds_first(tool, options.force_source) {
+        return install_source::install_from_source(
+            client,
+            layout,
+            tool,
+            host,
+            release,
+            Reason::Always,
+            options,
+        );
+    }
+    let candidate = match select_archive(tool, host, release, options.prefer_portable) {
+        Err(Error::Tool(ToolError::NoMatchingAsset { .. })) if tool.builds_for(host) => {
+            return install_source::install_from_source(
+                client,
+                layout,
+                tool,
+                host,
+                release,
+                Reason::NoArchive,
+                options,
+            );
+        }
+        selected => selected?,
+    };
+    if let Some(note) = tools::emulation_note(tool, tag, host) {
+        println!("{note}");
+    }
 
     let downloads = layout.downloads_dir();
     fs::create_dir_all(&downloads).map_err(StoreError::io("cannot create", &downloads))?;
     let work =
         tempfile::tempdir_in(&downloads).map_err(StoreError::io("cannot create", &downloads))?;
-    let wanted = Wanted {
-        tool: tool.name,
-        tag,
-        asset,
-        expected: &expected,
-    };
-    let archive = obtain_archive(client, layout, &wanted, options.keep_archives, work.path())?;
+    let archive = verify_candidate(
+        client,
+        layout,
+        tool,
+        release,
+        &candidate,
+        options,
+        work.path(),
+    )?;
     let version_dir = unpack_and_place(
         layout,
         tool.name,
@@ -159,7 +193,71 @@ pub fn install_release(
     )?;
     println!("Installed {} {tag} to {}", tool.name, version_dir.display());
     print_package_folders(&version_dir);
+    if tool.takes_x64_build_on(host) {
+        check_emulation(tool, tag, &version_dir, host);
+    }
     Ok(version_dir)
+}
+
+/// The verified archive of `release` for `host` and the candidate it is: a
+/// cached copy that matches the published checksums, or a download moved
+/// into `work_dir` (or into the cache, with the cache switch on).
+pub(super) fn verified_archive(
+    client: &GithubClient,
+    layout: &Layout,
+    tool: &ToolSpec,
+    host: Host,
+    release: &Release,
+    options: InstallOptions,
+    work_dir: &Path,
+) -> Result<(Candidate, PathBuf), Error> {
+    let candidate = select_archive(tool, host, release, options.prefer_portable)?;
+    let archive = verify_candidate(client, layout, tool, release, &candidate, options, work_dir)?;
+    Ok((candidate, archive))
+}
+
+fn verify_candidate(
+    client: &GithubClient,
+    layout: &Layout,
+    tool: &ToolSpec,
+    release: &Release,
+    candidate: &Candidate,
+    options: InstallOptions,
+    work_dir: &Path,
+) -> Result<PathBuf, Error> {
+    let asset = release.require_asset(&candidate.archive)?;
+    let expected = expected_hashes(
+        client,
+        release,
+        tool,
+        asset,
+        candidate,
+        options.allow_unverified,
+    )?;
+    let wanted = Wanted {
+        tool: tool.name,
+        tag: &release.tag_name,
+        asset,
+        expected: &expected,
+    };
+    obtain_archive(client, layout, &wanted, options.keep_archives, work_dir)
+}
+
+/// Runs the main binary of an x64 build once on Windows on Arm. A failure
+/// keeps the install and says where to report it.
+fn check_emulation(tool: &ToolSpec, tag: &str, version_dir: &Path, host: Host) {
+    let binary = version_dir.join(host.executable_name(tool.binary));
+    if let Err(err) = tools::version_output(&binary) {
+        let report = tool
+            .source
+            .issues_page()
+            .map(|page| format!(" Report it at {page}."))
+            .unwrap_or_default();
+        println!(
+            "{} {tag} didn't run under x64 emulation ({err}).{report}",
+            tool.name
+        );
+    }
 }
 
 /// The release's archive for `host`, portable first when `prefer_portable`.
@@ -334,7 +432,7 @@ fn unpack_and_place(
     let extracted = work_dir.join("extracted");
     candidate.format.extract(archive, &extracted)?;
     let package = archive::package_root(&extracted, executables)?;
-    let record = InstallRecord {
+    let record = InstallRecord::Release {
         archive: candidate.archive.clone(),
         variant: candidate.variant,
     };
@@ -349,7 +447,7 @@ fn unpack_and_place(
 }
 
 /// Points to the config templates and docs that ship in the release package.
-fn print_package_folders(version_dir: &Path) {
+pub(super) fn print_package_folders(version_dir: &Path) {
     for (label, folder) in [("Config templates", "config"), ("Docs", "docs")] {
         let path = version_dir.join(folder);
         if path.is_dir() {
@@ -458,7 +556,7 @@ mod tests {
         assert!(placed.join("config").join("testnet.toml").is_file());
         assert_eq!(
             InstallRecord::read_from(&placed),
-            Some(InstallRecord {
+            Some(InstallRecord::Release {
                 archive: "tool_v1.0.0_x.tar.gz".to_string(),
                 variant: Variant::Standard,
             })
