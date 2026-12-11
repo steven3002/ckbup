@@ -3,12 +3,13 @@
 Installer for official releases of CKB development tools.
 
 > **Early development.** ckbup installs, lists, switches, updates and removes
-> `ckb`, `ckb-cli`, `ckb-debugger`, `fnn` and `ckb-light-client`. `moleculec` is
-> planned.
+> `ckb`, `ckb-cli`, `ckb-debugger`, `fnn`, `ckb-light-client` and `moleculec`.
 
 ckbup downloads prebuilt binaries from each project's GitHub Releases, checks
 them against the published SHA-256 checksums, and keeps every installed version
-under one directory.
+under one directory. moleculec, which is published as source only, and the few
+platforms a project publishes no binary for are built from the official source
+with cargo (see [Source builds](#source-builds)).
 
 ## Build
 
@@ -27,6 +28,7 @@ ckbup install ckb                          # latest stable release
 ckbup install fnn@v0.9.1                   # a specific release tag (the leading "v" is optional)
 ckbup install ckb-light-client --portable  # prefer the portable build
 ckbup install ckb --keep-archives          # also keep the verified archive in the cache
+ckbup install moleculec                    # built from its crates.io source with cargo
 ckbup list                                 # installed versions of every tool
 ckbup list fnn                             # installed versions of one tool, with their folders
 ckbup list --available                     # newest stable releases on GitHub
@@ -57,6 +59,11 @@ Each install:
    records it as the active version. When you named the version, the tool is
    also held there (see [Update](#update)).
 
+For moleculec, step 1 is one request to the crates.io index instead, and a
+cargo build replaces steps 2 to 4; the same happens for a release that has no
+archive for your platform where ckbup has a build recipe (see
+[Source builds](#source-builds)).
+
 Installing another version of a tool later keeps the active one and prints the
 `ckbup use` command that switches to the new one.
 
@@ -79,16 +86,19 @@ ckb-cli           not installed
 ckb-debugger      not installed
 fnn               v0.10.1, v0.9.1 (active)
 ckb-light-client  not installed
+moleculec         not installed
 ```
 
-`ckbup list <tool>` shows each installed version of one tool with its folder.
-`list` only reads; it never changes anything.
+`ckbup list <tool>` shows each installed version of one tool with its folder,
+and marks a version that cargo built as `built from source`. `list` only
+reads; it never changes anything.
 
 `ckbup list --available` shows the newest 10 stable releases of each tool on
 GitHub, with their dates, which ones are installed or active, and what your OS
 and CPU lack for them. Drafts, releases marked as prereleases and tags with a
 `-` suffix (such as `-rc1`) are left out. It costs one GitHub API request per
-tool, five for all tools. Output from November 2026:
+tool, five for all tools, plus one request to the crates.io index for
+moleculec, whose versions come from crates.io. Output from November 2026:
 
 ```text
 $ ckbup list --available ckb-light-client
@@ -107,7 +117,9 @@ Older releases: https://github.com/nervosnetwork/ckb-light-client/releases
 ```
 
 A release that has no archive for your platform shows
-`no archive for <os>/<arch>`.
+`no archive for <os>/<arch>`, or `builds from source (needs cargo)` where
+ckbup builds it (every moleculec version, and the platforms under
+[Source builds](#source-builds)).
 
 ### Switch
 
@@ -142,7 +154,11 @@ Removing the only installed version of a tool also takes its binaries out of
 
 `ckbup update` moves every installed tool to its latest stable release and
 makes that release active. It downloads only when that release is not
-installed yet. It costs one GitHub API request per tool it checks, five at most.
+installed yet. It costs one GitHub API request per tool it checks, five at most,
+and one crates.io index request for moleculec. Where the new release has no
+archive for your platform, such as ckb-light-client on an arm64 host, the update
+builds it from source, which can take 25 minutes or more (see
+[Source builds](#source-builds)).
 
 ```text
 $ ckbup update
@@ -267,15 +283,139 @@ rm -rf ~/.ckbup/cache                            # Linux and macOS
 With `CKBUP_HOME` set, the cache is `$CKBUP_HOME/cache` (`$env:CKBUP_HOME\cache`
 in PowerShell).
 
+## Source builds
+
+ckbup builds a tool from its official source with `cargo install --locked`
+when:
+
+- the tool is moleculec, which is published on crates.io as source only;
+- the release has no archive for your platform and ckbup has a build recipe
+  for it: ckb-light-client on Linux and macOS arm64, from the release's git
+  tag, and ckb-debugger on macOS x86_64, from its crates.io package of the same
+  version, which upstream publishes from the release's own workflow.
+
+An official archive always wins: when a later release publishes one for your
+platform, `install` and `update` use it.
+
+The build starts at once, after one line that gives the expected time and free
+disk space, measured on 2 CPUs:
+
+| Tool | Time | Free disk |
+|---|---|---|
+| moleculec | 2 minutes or more | 0.4 GB |
+| ckb-debugger | 10 minutes or more | 2.3 GB |
+| ckb-light-client | 25 minutes or more | 2.5 GB |
+
+cargo's output is shown as it runs.
+
+### What a build needs
+
+ckbup checks these before it downloads anything, lists every missing one with
+the command that installs it, and stops:
+
+| Needed | By | Debian, Ubuntu | Fedora | macOS |
+|---|---|---|---|---|
+| Rust (cargo) | every build | `curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \| sh` | same | same |
+| rustup | ckb-debugger, ckb-light-client | same as Rust | same | same |
+| protoc | ckb-debugger | `sudo apt install -y protobuf-compiler` | package `protobuf-compiler` | `brew install protobuf` |
+| C and C++ compiler, make | ckb-light-client | `sudo apt install build-essential` | packages `gcc`, `gcc-c++`, `make` | `xcode-select --install` |
+| perl | ckb-light-client | `sudo apt install perl` | package `perl` | checked, no command given |
+| git | ckb-light-client | `sudo apt install git` | package `git` | `xcode-select --install` |
+
+ckb-light-client's build runs git to put its commit into `--version`, which
+ckbup checks after the build. `PROTOC` pointing at a protoc binary works too.
+On other Linux distributions ckbup names the Debian and Fedora packages. On
+Windows only moleculec is built from source, and it needs only Rust:
+rustup-init.exe from https://www.rust-lang.org/tools/install.
+
+ckb-light-client also needs libclang, and ckb-debugger a C compiler. ckbup
+doesn't look for those beforehand, because the crates that use them search by
+their own rules. When a build fails, ckbup looks for the messages of a missing
+protoc, libclang or compiler in cargo's output and prints the matching install
+command:
+
+| Missing | Debian, Ubuntu | Fedora | macOS |
+|---|---|---|---|
+| libclang | `sudo apt install libclang-dev` | `sudo dnf install clang-devel` | `xcode-select --install`, or `brew install llvm` |
+
+On Linux, ckbup adds `-include cstdint` to `CXXFLAGS` for ckb-light-client,
+after any flags you set: the RocksDB 8.5 that v0.5.4 uses does not build with
+GCC 15's C++ library without it.
+
+### Rust toolchains
+
+ckb-debugger and ckb-light-client pin their Rust version in their repositories
+(1.95.0 for ckb-debugger v1.1.2, 1.92.0 for ckb-light-client v0.5.4). ckbup
+reads the pin at the release's tag and builds with `cargo +<pin>`. If rustup
+lacks that version, ckbup installs it with rustup's minimal profile, about 92
+to 121 MB to download and 0.6 GB on disk, and leaves it installed for later
+builds. It tells you how to remove it:
+
+```text
+Rust 1.92.0 stays installed for later builds. Remove it with: rustup toolchain uninstall 1.92.0
+```
+
+moleculec builds with your default toolchain. ckbup never lets rustup install
+a toolchain by itself, and never lets it update itself either: the install
+runs with `--no-self-update`. A Rust installed without rustup, for example from a
+distribution package, builds moleculec but not the pinned tools.
+
+### The build folder
+
+Each build runs in `~/.ckbup/downloads/<tool>-<version>.build/`, which holds
+cargo's `target/`, its install root and `build.log`, a copy of cargo's output.
+cargo uses your own `CARGO_HOME` (normally `~/.cargo`), so the mirrors and
+proxies in its `config.toml` apply. Its caches there grow by about 0.2 to
+0.4 GB for each of ckb-debugger and ckb-light-client.
+
+- After a successful install, ckbup deletes the folder.
+- After a failure or Ctrl-C, it keeps the folder, up to about 1.4 GB for
+  ckb-light-client, and prints its path and size. Running the same command
+  again reuses what cargo already compiled.
+- `install` and `update` delete a build folder that is more than 7 days old,
+  unless a build is using it.
+- Two ckbup runs never build the same version at once; the second one stops
+  with `another ckbup is building <tool> <version>`.
+
+### After the build
+
+ckbup checks that cargo installed the binaries, runs the main one with
+`--version` and checks that it prints the version, plus the commit for a git
+build. It then installs the binaries like a release package. Its
+`.ckbup.toml` records the crates.io package, or the git URL and commit, and
+the toolchain and `rustc` version that built it.
+
+A source-built ckb-light-client also gets the `config/` templates of the same
+release's official x86_64 archive for your OS, which ckbup downloads and
+verifies like any release archive.
+
+### moleculec
+
+Its versions come from the crates.io index: `ckbup install moleculec@0.9.1`
+and `moleculec@v0.9.1` are the same. A version that was yanked from crates.io
+is refused before cargo runs:
+
+```text
+$ ckbup install moleculec@0.7.4
+error: moleculec 0.7.4 was yanked on crates.io; pick another version (ckbup list moleculec --available)
+```
+
+moleculec finds its plugins `moleculec-c`, `moleculec-rust` and
+`moleculec-rust-lazy-reader` on `PATH`, and they must come from the same
+version: a mixed set silently generates code stamped with the plugin's
+version. ckbup switches all four together, and takes out of `~/.ckbup/bin/` a
+plugin that the active version doesn't have.
+
 ## Supported tools
 
-| Tool | Repository | Put on `PATH` |
+| Tool | Releases from | Put on `PATH` |
 |---|---|---|
 | ckb | nervosnetwork/ckb | `ckb` |
 | ckb-cli | nervosnetwork/ckb-cli | `ckb-cli` |
 | ckb-debugger | nervosnetwork/ckb-standalone-debugger | `ckb-debugger` |
 | fnn | nervosnetwork/fiber | `fnn`, `fnn-cli` |
 | ckb-light-client | nervosnetwork/ckb-light-client | `ckb-light-client` |
+| moleculec | the crates.io package `moleculec` | `moleculec`, `moleculec-c`, `moleculec-rust`, `moleculec-rust-lazy-reader` |
 
 The ckb package also contains a copy of `ckb-cli`. ckbup keeps it inside the
 package and never puts it on `PATH`; install the `ckb-cli` tool for that.
@@ -299,8 +439,30 @@ Builds published by the latest stable releases (checked November 2026):
    `ckbup install ckb-light-client@v0.5.5-rc1`.
 
 ckbup decides from the asset list of the release you ask for, so older
-releases may cover fewer hosts. No release of any tool has a Windows arm64
-binary; ckbup reports that before it contacts GitHub.
+releases may cover fewer hosts. Where the table says none, ckbup builds the
+tool from source (see [Source builds](#source-builds)).
+
+### Windows on Arm
+
+No release of any tool has a Windows arm64 binary. Windows 11 on Arm runs x64
+programs under emulation, so there ckbup installs the x64 Windows builds and
+says so:
+
+```text
+No Windows Arm64 build of fnn v0.10.1; installing the x64 build, which Windows runs under emulation.
+```
+
+ckbup asks Windows for the machine's own architecture, so it knows it is on
+Arm even when ckbup itself runs as an x64 program. After the install it runs
+the new binary's `--version` once; if that fails, the install stays and ckbup
+says where to report it. Windows 10 on Arm runs only x86 programs, not x64
+ones, so ckbup stops there before contacting GitHub:
+
+```text
+error: This Windows on Arm can't run x64 programs; ckbup needs Windows 11 to install fnn.
+```
+
+moleculec is built natively with your cargo.
 
 ### Standard and portable builds
 
@@ -384,13 +546,14 @@ ckbup.
 ├── active.toml                         active version per tool, and the held tools
 ├── bin/                                copies of the active binaries
 ├── cache/<tool>/<version>/             archives kept with --keep-archives
-├── downloads/                          downloads in progress, or interrupted
+├── downloads/                          downloads and source builds in progress, or interrupted
 └── toolchains/<tool>/<version>/        every installed release package
 ```
 
 Each version folder that ckbup installs also holds `.ckbup.toml`, which
-records the archive it came from and whether that was a portable build. ckbup
-never copies it to `bin/`.
+records the archive it came from and whether that was a portable build, or for
+a source build what cargo built it from and with which Rust. ckbup never
+copies it to `bin/`.
 
 ckbup also leaves short-lived entries there:
 
@@ -403,12 +566,16 @@ ckbup also leaves short-lived entries there:
   After it stopped part-way, the `.part` and `.part.toml` stay for the next
   run, and so does the `.lock` when ckbup was killed;
 - `downloads/.tmp*`, the work folder of an install, which stays behind only
-  when ckbup was killed.
+  when ckbup was killed;
+- `downloads/<tool>-<version>.build/` and its `.build.lock` while a source
+  build runs. The folder stays after a failed or stopped build, for the next
+  run (see [The build folder](#the-build-folder)).
 
 `list` ignores them. ckbup deletes the `.removing` folders and `.old` copies
 the next time it installs, switches, updates or removes that tool, and the
 next install of that version replaces a `.partial` folder. `install` and
-`update` delete download leftovers that are more than 7 days old.
+`update` delete download leftovers and build folders that are more than 7 days
+old.
 
 ## Development
 
@@ -416,7 +583,7 @@ next install of that version replaces a `.partial` folder. `install` and
 cargo fmt --check
 cargo clippy --all-targets -- -D warnings
 cargo test
-cargo test -- --ignored                 # GitHub requests and real installs into a temporary home
+cargo test -- --ignored                 # GitHub requests, real installs and source builds into a temporary home
 ```
 
 ## Author
