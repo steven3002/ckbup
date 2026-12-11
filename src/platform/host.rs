@@ -42,6 +42,9 @@ pub struct Host {
 }
 
 impl Host {
+    /// The OS, and the CPU architecture of the machine. On Windows that is the
+    /// native architecture, which differs from ckbup's own when an x64 ckbup
+    /// runs on Windows on Arm.
     pub fn detect() -> Self {
         let os = match std::env::consts::OS {
             "linux" => Os::Linux,
@@ -49,12 +52,15 @@ impl Host {
             "windows" => Os::Windows,
             other => Os::Other(other),
         };
-        let arch = match std::env::consts::ARCH {
+        let process_arch = match std::env::consts::ARCH {
             "x86_64" => Arch::X86_64,
             "aarch64" => Arch::Aarch64,
             other => Arch::Other(other),
         };
-        Host { os, arch }
+        Host {
+            os,
+            arch: native_arch().unwrap_or(process_arch),
+        }
     }
 
     pub fn executable_name(self, binary: &str) -> String {
@@ -90,6 +96,28 @@ impl Host {
         };
         Some(format!("{arch}-{os}"))
     }
+}
+
+#[cfg(windows)]
+fn native_arch() -> Option<Arch> {
+    super::windows_arch::native_arch()
+}
+
+#[cfg(not(windows))]
+fn native_arch() -> Option<Arch> {
+    None
+}
+
+/// Whether this Windows runs x64 programs, which Windows on Arm needs for the
+/// x64 builds it installs. Always `false` elsewhere.
+#[cfg(windows)]
+pub fn runs_x64_programs() -> bool {
+    super::windows_arch::runs_x64_programs()
+}
+
+#[cfg(not(windows))]
+pub fn runs_x64_programs() -> bool {
+    false
 }
 
 #[cfg(test)]
