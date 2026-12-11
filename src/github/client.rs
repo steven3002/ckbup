@@ -56,6 +56,13 @@ impl GithubClient {
         Self::new(None, None)
     }
 
+    /// A client for the local test server that holds `token`, to show which
+    /// requests never carry it.
+    #[cfg(test)]
+    pub fn for_test_server_with_token(token: &str) -> Self {
+        Self::new(Some(token.to_string()), None)
+    }
+
     fn new(token: Option<String>, proxy: Option<Proxy>) -> Self {
         let config = Agent::config_builder()
             .user_agent(USER_AGENT)
